@@ -91,8 +91,10 @@ def render(findings: list[Finding],
             LINE,
             f"Generated      {_fmt(datetime.now())}",
             f"Log analysed   {source}",
-            f"Events parsed  {len(parsed.events)} authentication attempts"
-            f"  ({parsed.skipped} non-auth lines skipped)",
+            f"Events parsed  {len(parsed.events)} remote authentication attempts"
+            f"  ({parsed.skipped} unrecognised line(s) skipped"
+            + (f", {parsed.filtered} local logon(s) ignored" if parsed.filtered else "")
+            + ")",
             "",
             f"VERDICT        {label}",
             f"               {explanation}",
@@ -177,7 +179,7 @@ def recommendations(findings: list[Finding]) -> list[str]:
     ips = sorted({f.source_ip for f in findings if f.source_ip})
 
     if compromised:
-        users = sorted({str(f.detail.get("username", "?")) for f in compromised})
+        users = sorted({str(f.detail.get("username") or "?") for f in compromised})
         out += [
             "  IMMEDIATE",
             f"  1. Treat {', '.join(users)} as compromised until proven otherwise.",
@@ -246,6 +248,7 @@ def to_json(findings: list[Finding], parsed: ParseResult, source: str) -> str:
         "generated": datetime.now().isoformat(timespec="seconds"),
         "events_parsed": len(parsed.events),
         "lines_skipped": parsed.skipped,
+        "local_logons_ignored": parsed.filtered,
         "verdict": label,
         "verdict_detail": explanation,
         "findings": [{

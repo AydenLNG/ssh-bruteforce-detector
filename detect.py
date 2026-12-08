@@ -61,7 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="JSON instead of text")
     ap.add_argument("--out", help="write to this file as well as stdout")
     ap.add_argument("--year", type=int, default=None,
-                    help="year to assume for syslog timestamps (they omit it)")
+                    help="year of the LAST entry in a classic syslog file, which "
+                         "omits the year (default: current year); earlier entries "
+                         "step back a year at each Dec->Jan wrap")
     ap.add_argument("--evidence", type=int, default=6,
                     help="raw log lines quoted per finding (default 6)")
 
@@ -79,16 +81,22 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     path = Path(args.logfile)
-    if not path.exists():
-        print(f"error: no such file: {path}", file=sys.stderr)
+    if not path.is_file():
+        print(f"error: not a file: {path}", file=sys.stderr)
         return 3
 
-    parsed = parsers.parse(path, args.year)
+    try:
+        parsed = parsers.parse(path, args.year)
+    except OSError as exc:
+        print(f"error: cannot read {path}: {exc.strerror or exc}", file=sys.stderr)
+        return 3
 
     # A parser that understood nothing must not look like a clean log. These two
     # outcomes produce identical findings lists, so the distinction has to be made
     # here, loudly, or the tool reports "all clear" on a file it could not read.
-    if not parsed.events:
+    # Records that were understood and deliberately filtered (local logons) DO
+    # count as understanding the file: that is a clean result, not a parse failure.
+    if not parsed.events and not parsed.filtered:
         print(f"error: parsed 0 authentication events from {path}", file=sys.stderr)
         print(f"       {parsed.skipped} line(s) were not recognised.", file=sys.stderr)
         for sample in parsed.unparsed_samples:

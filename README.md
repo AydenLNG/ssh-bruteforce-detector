@@ -53,20 +53,46 @@ Separating 1 from 2 is what makes it automatable:
 
 ```bash
 python detect.py /var/log/auth.log --out /tmp/r.txt
-[ $? -ge 2 ] && mail -s "possible compromise on $(hostname)" me@example.com < /tmp/r.txt
+rc=$?
+[ $rc -eq 2 ] && mail -s "possible compromise on $(hostname)" me@example.com < /tmp/r.txt
+[ $rc -eq 3 ] && echo "detector could not parse the log" >&2
 ```
+
+### Supported Linux log formats
+
+- Classic syslog timestamps (`Nov 16 09:12:03`) and RFC 3339 timestamps
+  (`2026-11-16T09:12:03.123456+00:00`, the rsyslog default on Ubuntu 23.10+)
+- `sshd`, and `sshd-session` / `sshd-auth` (OpenSSH 9.8+)
+- `Failed password|publickey|keyboard-interactive`, `Accepted ...`, standalone
+  `Invalid user` lines (counted only when the same sshd process logged no `Failed`
+  line, to avoid double-counting), and rsyslog's `message repeated N times: [...]`
 
 ### Getting a Windows log
 
 The Windows Security log is read from a CSV export rather than the native `.evtx`
-binary, so that the tool runs and is testable on any platform:
+binary, so that the tool runs and is testable on any platform. Event Viewer's own
+"Save As CSV" is **not** suitable: it puts the user, address and logon type inside
+the message text rather than in columns. Export with PowerShell instead (run as
+Administrator):
 
 ```powershell
-wevtutil qe Security /q:"*[System[(EventID=4624 or EventID=4625)]]" /f:text > security.txt
+Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625} | ForEach-Object {
+    $d = @{}
+    ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }
+    [pscustomobject]@{
+        TimeCreated    = $_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
+        EventID        = $_.Id
+        Computer       = $_.MachineName
+        TargetUserName = $d.TargetUserName
+        IpAddress      = $d.IpAddress
+        LogonType      = $d.LogonType
+        SubStatus      = $d.SubStatus
+    }
+} | Export-Csv security.csv -NoTypeInformation -Encoding UTF8
 ```
 
-Or in Event Viewer: Security log, **Save All Events As**, CSV. Required columns are
-`TimeCreated, EventID, TargetUserName, IpAddress, LogonType, SubStatus`.
+Required columns are `TimeCreated, EventID, TargetUserName, IpAddress, LogonType,
+SubStatus` (case-insensitive; extra columns are ignored).
 
 ---
 
@@ -178,7 +204,7 @@ so a reader who disagrees with the numbers can see what produced the findings.
 python -m pytest -v
 ```
 
-71 tests. The rule tests double as the specification: unit tests on hand-built
+97 tests. The rule tests double as the specification: unit tests on hand-built
 events for precision, integration tests against the sample logs where the ground
 truth is known because `samples/generate.py` generated it.
 
@@ -226,9 +252,11 @@ Stated here rather than discovered later.
   not a bug, and is the reason thresholds are printed in the report.
 - **Timestamps are naive local time.** Correlating logs from hosts in different
   timezones would need timezone handling first.
-- **`auth.log` has no year.** Syslog records `Nov 16 09:12:03` and nothing more. The
-  current year is assumed unless `--year` is passed, so a log spanning New Year will
-  be wrong for the earlier portion.
+- **Classic `auth.log` has no year.** Syslog records `Nov 16 09:12:03` and nothing
+  more. The last entry is assumed to be in the current year (or `--year`), and
+  earlier entries step back a year at each Dec → Jan wrap. A file covering more
+  than a year with a gap that hides a wrap would still be misdated. RFC 3339
+  timestamps carry the year and are not affected.
 - **Windows input is a CSV export, not `.evtx`.** Reading the native binary format
   needs a Windows-only library, which would make the project untestable elsewhere.
   The cost is one manual export step.
