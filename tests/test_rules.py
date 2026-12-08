@@ -171,6 +171,17 @@ class TestBruteForce:
         assert len(f.events) >= DEFAULTS.brute_force_failures
         assert all(e.outcome.is_failed for e in f.events)
 
+    def test_success_before_the_attack_does_not_raise_severity(self):
+        """A login from this address yesterday says nothing about today's attack."""
+        events = [ok(-86400)] + [fail(i * 5) for i in range(6)]
+        assert detect_brute_force(events)[0].severity == "medium"
+
+    def test_missing_usernames_do_not_crash(self):
+        """Windows can record a 4625 with no TargetUserName."""
+        events = [fail(i * 5, user=None if i % 2 else "admin") for i in range(12)]
+        f = detect_brute_force(events)[0]
+        assert f.detail["usernames"] == ["-", "admin"]
+
     def test_respects_custom_thresholds(self):
         events = [fail(i * 10) for i in range(4)]
         assert detect_brute_force(events) == []
@@ -237,6 +248,15 @@ class TestPasswordSpray:
         events = [fail(i * 20, user=f"user{i}") for i in range(12)]
         events.append(ok(400, user="user3"))
         assert detect_password_spray(events)[0].severity == "high"
+
+    def test_success_before_the_spray_does_not_raise_severity(self):
+        events = [ok(-86400, user="user3")]
+        events += [fail(i * 20, user=f"user{i}") for i in range(12)]
+        assert detect_password_spray(events)[0].severity == "medium"
+
+    def test_missing_usernames_do_not_crash(self):
+        events = [fail(i * 5, user=None if i == 0 else f"u{i}") for i in range(12)]
+        assert len(detect_password_spray(events)) == 1
 
     def test_handles_empty_input(self):
         assert detect_password_spray([]) == []
@@ -306,6 +326,20 @@ class TestSuccessAfterFailures:
         f = detect_success_after_failures(events)[0]
         assert any(e.outcome is Outcome.SUCCESS for e in f.events)
         assert f.events[-1].outcome is Outcome.SUCCESS
+
+    def test_failures_in_the_same_second_as_the_success_count(self):
+        """
+        Syslog has one-second resolution. Guesses logged in the same second as the
+        success, but before it in the file, are still prior failures.
+        """
+        events = [fail(0), fail(1), fail(1), ok(1)]
+        findings = detect_success_after_failures(events)
+        assert len(findings) == 1
+        assert findings[0].detail["prior_failures"] == 3
+
+    def test_failures_after_the_success_in_the_same_second_do_not_count(self):
+        events = [fail(0), fail(0), ok(1), fail(1)]
+        assert detect_success_after_failures(events) == []
 
     def test_invalid_user_failures_count(self):
         """A failure against a nonexistent account is still a failed attempt."""

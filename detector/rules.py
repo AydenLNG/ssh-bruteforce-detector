@@ -21,6 +21,7 @@ not a detector.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
@@ -146,6 +147,22 @@ def failures(events: list[Event]) -> list[Event]:
     return [e for e in events if e.outcome.is_failed]
 
 
+def _user(e: Event) -> str:
+    """Username for counting and display. Windows can record none."""
+    return e.username or "-"
+
+
+def _success_after(ip_events: list[Event], first: Event) -> bool:
+    """
+    Did this IP log in successfully at or after `first`?
+
+    A success from the same address days BEFORE the attack says nothing about
+    whether the attack worked, so it must not raise severity.
+    """
+    return any(e.outcome == Outcome.SUCCESS and e.timestamp >= first.timestamp
+               for e in ip_events)
+
+
 # ---------------------------------------------------------------------------
 # Rules - YOUR PART
 # ---------------------------------------------------------------------------
@@ -174,8 +191,8 @@ def detect_brute_force(
         if not failed or peak < t.brute_force_failures:
             continue
 
-        usernames = sorted({e.username for e in failed})
-        succeeded = any(e.outcome == Outcome.SUCCESS for e in ip_events)
+        usernames = sorted({_user(e) for e in failed})
+        succeeded = _success_after(ip_events, failed[0])
 
         findings.append(
             Finding(
@@ -216,7 +233,7 @@ def detect_password_spray(
         failed = failures(ip_events)
 
         for window in sliding_windows(failed, t.spray_window):
-            counts = Counter(e.username for e in window)
+            counts = Counter(_user(e) for e in window)
             distinct_users = len(counts)
             max_attempts = max(counts.values(), default=0)
 
@@ -224,9 +241,7 @@ def detect_password_spray(
                 distinct_users >= t.spray_users
                 and max_attempts <= t.spray_max_per_user
             ):
-                succeeded = any(
-                    e.outcome == Outcome.SUCCESS for e in ip_events
-                )
+                succeeded = _success_after(ip_events, window[0])
 
                 findings.append(
                     Finding(
@@ -263,21 +278,25 @@ def detect_success_after_failures(
     failures before the success count, and each success is reported separately.
     """
     findings: list[Finding] = []
+    window = timedelta(seconds=t.success_window)
 
     for ip, ip_events in group_by_ip(events).items():
-        failed = failures(ip_events)
+        # Walk the events in order, so "before the success" means earlier in the
+        # log, not strictly earlier timestamp. Syslog has one-second resolution,
+        # and the last few guesses often share a second with the success.
+        fail_times: list = []
+        fail_events: list[Event] = []
 
         for success in ip_events:
+            if success.outcome.is_failed:
+                fail_times.append(success.timestamp)
+                fail_events.append(success)
+                continue
             if success.outcome != Outcome.SUCCESS:
                 continue
 
-            prior = [
-                event
-                for event in failed
-                if 0
-                < (success.timestamp - event.timestamp).total_seconds()
-                <= t.success_window
-            ]
+            start = bisect_left(fail_times, success.timestamp - window)
+            prior = fail_events[start:]
 
             if len(prior) < t.success_after_failures:
                 continue
